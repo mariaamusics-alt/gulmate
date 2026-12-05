@@ -1,0 +1,6 @@
+{
+  "name": "Gulmate",
+  "description": "Find Your Soulmate — matrimony application featuring match discovery, verified profiles, partner filters, express interest, instant messaging, and AI compatibility insights.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

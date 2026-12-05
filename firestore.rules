@@ -1,0 +1,358 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions for security validation
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // ----------------------------------------------------
+    // USERS COLLECTION: users/{uid}
+    // Account metadata, phone number, lifecycle status
+    // ----------------------------------------------------
+    match /users/{userId} {
+      // Owner can read their own account record
+      allow read: if isOwner(userId);
+
+      // Owner can create their account; UID must match authenticated UID
+      allow create: if isOwner(userId) && request.resource.data.uid == userId;
+
+      // Owner can update their account metadata; UID cannot be mutated
+      allow update: if isOwner(userId) && request.resource.data.uid == userId;
+
+      // Deletion is restricted to authoritative server execution / account deletion pipeline
+      allow delete: if false;
+    }
+
+    // ----------------------------------------------------
+    // PUBLIC PROFILES: public_profiles/{uid}
+    // Discovery catalog: Zero private contact details
+    // ----------------------------------------------------
+    match /public_profiles/{userId} {
+      // Any authenticated user may browse public candidate discovery profiles
+      allow read: if isAuthenticated();
+
+      // Only the profile owner may create/update/delete their public profile
+      allow create, update: if isOwner(userId) && request.resource.data.uid == userId;
+      allow delete: if isOwner(userId);
+    }
+
+    // ----------------------------------------------------
+    // DETAILED PROFILES: detailed_profiles/{uid}
+    // Matrimonial background: family, education, gotra, etc.
+    // ----------------------------------------------------
+    match /detailed_profiles/{userId} {
+      // Authenticated users viewing candidate profiles may read detailed background
+      allow read: if isAuthenticated();
+
+      // Only the profile owner may create/update their detailed profile
+      allow create: if isOwner(userId) && request.resource.data.uid == userId;
+      allow update: if isOwner(userId) && request.resource.data.uid == userId;
+      allow delete: if isOwner(userId);
+    }
+
+    // ----------------------------------------------------
+    // PRIVATE DETAILS: private_details/{uid}
+    // Strictly confidential: Phone, address, ID docs
+    // DEFAULT DENY TO ALL OTHER USERS
+    // ----------------------------------------------------
+    match /private_details/{userId} {
+      // Strictly restricted to the document owner only
+      // Cross-user access is NEVER granted to arbitrary clients
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && request.resource.data.uid == userId;
+      allow update: if isOwner(userId) && request.resource.data.uid == userId;
+      allow delete: if isOwner(userId);
+    }
+
+    // ----------------------------------------------------
+    // REQUESTS: requests/{requestId}
+    // Express Interest requests
+    // ----------------------------------------------------
+    match /requests/{requestId} {
+      // Only the sender or the receiver can read the request document
+      allow read: if isAuthenticated() && (
+        resource == null ||
+        resource.data.senderUid == request.auth.uid ||
+        resource.data.receiverUid == request.auth.uid
+      );
+
+      // Sender can create a PENDING request; senderUid cannot be spoofed
+      allow create: if isAuthenticated() &&
+        request.resource.data.senderUid == request.auth.uid &&
+        request.resource.data.senderUid != request.resource.data.receiverUid &&
+        request.resource.data.status == 'PENDING';
+
+      // Updates: Sender can cancel a pending request; Receiver can accept/decline
+      // Participants cannot change the senderUid or receiverUid
+      allow update: if isAuthenticated() &&
+        request.resource.data.senderUid == resource.data.senderUid &&
+        request.resource.data.receiverUid == resource.data.receiverUid &&
+        (
+          // Sender cancels pending request
+          (resource.data.senderUid == request.auth.uid &&
+           resource.data.status == 'PENDING' &&
+           request.resource.data.status == 'CANCELLED') ||
+          // Sender can re-send previously cancelled or declined request
+          (resource.data.senderUid == request.auth.uid &&
+           (resource.data.status == 'CANCELLED' || resource.data.status == 'DECLINED') &&
+           request.resource.data.status == 'PENDING') ||
+          // Receiver responds to pending request
+          (resource.data.receiverUid == request.auth.uid &&
+           resource.data.status == 'PENDING' &&
+           (request.resource.data.status == 'ACCEPTED' || request.resource.data.status == 'DECLINED'))
+        );
+
+      // Client deletion denied to preserve audit trail
+      allow delete: if false;
+    }
+
+    // ----------------------------------------------------
+    // MATCHES: matches/{matchId}
+    // Mutual match records
+    // ----------------------------------------------------
+    match /matches/{matchId} {
+      // Participants in the match may read the match document
+      allow read: if isAuthenticated() && (
+        resource == null ||
+        ('participantUids' in resource.data && resource.data.participantUids is list && request.auth.uid in resource.data.participantUids) ||
+        ('participantUidA' in resource.data && resource.data.participantUidA == request.auth.uid) ||
+        ('participantUidB' in resource.data && resource.data.participantUidB == request.auth.uid) ||
+        ('user1Uid' in resource.data && resource.data.user1Uid == request.auth.uid) ||
+        ('user2Uid' in resource.data && resource.data.user2Uid == request.auth.uid)
+      );
+
+      // Matches are strictly server-authoritative (Cloud Functions / Admin SDK only).
+      // Client creation, update, and deletion are strictly denied.
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Helper function to fetch match document data
+    function getMatchData(pairId) {
+      return get(/databases/$(database)/documents/matches/$(pairId)).data;
+    }
+
+    // Helper function to fetch conversation document data
+    function getConversationData(convId) {
+      return get(/databases/$(database)/documents/conversations/$(convId)).data;
+    }
+
+    // Helper function to check if either user has blocked the other (bidirectional block protection)
+    function isBlocked(uidA, uidB) {
+      return exists(/databases/$(database)/documents/blocks/$(uidA + '_' + uidB)) ||
+             exists(/databases/$(database)/documents/blocks/$(uidB + '_' + uidA));
+    }
+
+    // Helper function to verify that the authenticated user is an active participant
+    // in a server-authoritative ACTIVE match with exactly two participants and no bidirectional block
+    function isActiveConversationParticipant(conversationId) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/matches/$(conversationId)) &&
+        getMatchData(conversationId).status == 'ACTIVE' &&
+        getMatchData(conversationId).isActive == true &&
+        getMatchData(conversationId).participantUids is list &&
+        getMatchData(conversationId).participantUids.size() == 2 &&
+        request.auth.uid in getMatchData(conversationId).participantUids &&
+        !isBlocked(getMatchData(conversationId).participantUids[0], getMatchData(conversationId).participantUids[1]);
+    }
+
+    // Helper function to verify that conversation participantUids match the authoritative match participantUids
+    function conversationMatchesAuthoritativeMatch(conversationId, convParticipantUids) {
+      return convParticipantUids is list &&
+        convParticipantUids.size() == 2 &&
+        convParticipantUids.hasAll(getMatchData(conversationId).participantUids) &&
+        getMatchData(conversationId).participantUids.hasAll(convParticipantUids);
+    }
+
+    // ----------------------------------------------------
+    // CONVERSATIONS: conversations/{conversationId}
+    // 1-to-1 conversation metadata
+    // Strictly gated by server-authoritative ACTIVE mutual match in matches/{conversationId}
+    // ----------------------------------------------------
+    match /conversations/{conversationId} {
+      // READ:
+      // Authorize via authoritative ACTIVE match in matches/{conversationId}.
+      // If conversation doc does not yet exist (resource == null), authorize through the match doc
+      // without dereferencing resource.data.
+      // If conversation doc exists, its participantUids must match authoritative match participantUids.
+      allow get: if isActiveConversationParticipant(conversationId) && (
+        resource == null ||
+        conversationMatchesAuthoritativeMatch(conversationId, resource.data.participantUids)
+      );
+
+      // List queries require participant authorization and mutual match
+      allow list: if isActiveConversationParticipant(conversationId) &&
+        conversationMatchesAuthoritativeMatch(conversationId, resource.data.participantUids);
+
+      // CREATE:
+      // Only authenticated participant with an authoritative ACTIVE match may create conversation.
+      // participantUids must exactly match the authoritative match participantUids.
+      allow create: if isActiveConversationParticipant(conversationId) &&
+        conversationMatchesAuthoritativeMatch(conversationId, request.resource.data.participantUids) &&
+        request.resource.data.conversationId == conversationId;
+
+      // UPDATE:
+      // Only active match participants may update lastMessage, timestamps, unreadCounts.
+      // participantUids and conversationId are strictly immutable.
+      allow update: if isActiveConversationParticipant(conversationId) &&
+        conversationMatchesAuthoritativeMatch(conversationId, resource.data.participantUids) &&
+        request.resource.data.participantUids.size() == 2 &&
+        request.resource.data.participantUids.hasAll(resource.data.participantUids) &&
+        resource.data.participantUids.hasAll(request.resource.data.participantUids) &&
+        request.resource.data.conversationId == resource.data.conversationId;
+
+      // Client deletion strictly denied
+      allow delete: if false;
+
+      // --------------------------------------------------
+      // MESSAGES SUB-COLLECTION: conversations/{conversationId}/messages/{messageId}
+      // --------------------------------------------------
+      match /messages/{messageId} {
+        // READ:
+        // Requires authenticated caller, authoritative ACTIVE match, participant membership,
+        // no bidirectional blocks, and conversation participant alignment if conversation exists.
+        allow read: if isActiveConversationParticipant(conversationId) &&
+          (
+            !exists(/databases/$(database)/documents/conversations/$(conversationId)) ||
+            conversationMatchesAuthoritativeMatch(conversationId, getConversationData(conversationId).participantUids)
+          );
+
+        // CREATE:
+        // - Authenticated caller is senderUid
+        // - Authoritative ACTIVE match exists and neither participant is blocked
+        // - senderUid and receiverUid are distinct participants belonging to the match
+        // - If conversation doc exists, participants align with authoritative match
+        // - Initial status must be SENT
+        // - Non-empty string body
+        // - messageId matches Firestore document path ID
+        // - Valid positive createdAt timestamp
+        // - deliveredAt and readAt absent/null on creation
+        allow create: if isActiveConversationParticipant(conversationId) &&
+          request.resource.data.senderUid == request.auth.uid &&
+          request.resource.data.senderUid != request.resource.data.receiverUid &&
+          request.resource.data.receiverUid in getMatchData(conversationId).participantUids &&
+          (
+            !exists(/databases/$(database)/documents/conversations/$(conversationId)) ||
+            conversationMatchesAuthoritativeMatch(conversationId, getConversationData(conversationId).participantUids)
+          ) &&
+          request.resource.data.status == 'SENT' &&
+          request.resource.data.body is string &&
+          request.resource.data.body.size() > 0 &&
+          request.resource.data.messageId == messageId &&
+          request.resource.data.createdAt is int &&
+          request.resource.data.createdAt > 0 &&
+          (!('deliveredAt' in request.resource.data) || request.resource.data.deliveredAt == null) &&
+          (!('readAt' in request.resource.data) || request.resource.data.readAt == null);
+
+        // UPDATE:
+        // - Strictly restricted to the message receiver advancing status:
+        //   SENT -> DELIVERED, SENT -> READ, DELIVERED -> READ
+        // - READ is terminal (cannot transition backwards or update further)
+        // - All core message fields (senderUid, receiverUid, body, createdAt, messageId) are immutable
+        allow update: if isActiveConversationParticipant(conversationId) &&
+          resource.data.receiverUid == request.auth.uid &&
+          request.resource.data.senderUid == resource.data.senderUid &&
+          request.resource.data.receiverUid == resource.data.receiverUid &&
+          request.resource.data.body == resource.data.body &&
+          request.resource.data.createdAt == resource.data.createdAt &&
+          request.resource.data.messageId == resource.data.messageId &&
+          (!('conversationId' in request.resource.data) || request.resource.data.conversationId == conversationId) &&
+          (
+            (
+              resource.data.status == 'SENT' &&
+              request.resource.data.status == 'DELIVERED' &&
+              request.resource.data.deliveredAt is int &&
+              request.resource.data.deliveredAt > 0 &&
+              (!('readAt' in request.resource.data) || request.resource.data.readAt == null)
+            ) ||
+            (
+              resource.data.status == 'SENT' &&
+              request.resource.data.status == 'READ' &&
+              request.resource.data.readAt is int &&
+              request.resource.data.readAt > 0 &&
+              (
+                (!('deliveredAt' in request.resource.data) || request.resource.data.deliveredAt == null) ||
+                (request.resource.data.deliveredAt is int && request.resource.data.deliveredAt > 0)
+              )
+            ) ||
+            (
+              resource.data.status == 'DELIVERED' &&
+              request.resource.data.status == 'READ' &&
+              request.resource.data.readAt is int &&
+              request.resource.data.readAt > 0 &&
+              request.resource.data.deliveredAt == resource.data.deliveredAt &&
+              request.resource.data.deliveredAt is int &&
+              request.resource.data.deliveredAt > 0
+            )
+          );
+
+        // Message deletion is forbidden
+        allow delete: if false;
+      }
+    }
+
+    // ----------------------------------------------------
+    // BLOCKS: blocks/{blockId}
+    // User blocking records
+    // ----------------------------------------------------
+    match /blocks/{blockId} {
+      // Blocker or blocked user can read the block record (or check existence when null)
+      allow read: if isAuthenticated() && (
+        resource == null ||
+        ('blockerUid' in resource.data && resource.data.blockerUid == request.auth.uid) ||
+        ('blockedUid' in resource.data && resource.data.blockedUid == request.auth.uid)
+      );
+
+      // Blocker can create a block; blockerUid cannot be spoofed
+      allow create: if isAuthenticated() &&
+        request.resource.data.blockerUid == request.auth.uid &&
+        request.resource.data.blockerUid != request.resource.data.blockedUid;
+
+      // Block records are immutable
+      allow update: if false;
+
+      // Blocker can unblock
+      allow delete: if isAuthenticated() && resource.data.blockerUid == request.auth.uid;
+    }
+
+    // ----------------------------------------------------
+    // NOTIFICATIONS: notifications/{notificationId}
+    // Real-time user notifications for likes, shortlists, requests, matches, and messages
+    // ----------------------------------------------------
+    match /notifications/{notificationId} {
+      // Only the recipient may read their notifications
+      allow read: if isAuthenticated() && (
+        resource == null ||
+        resource.data.recipientUid == request.auth.uid
+      );
+
+      // Authenticated actor can create a notification for another user
+      allow create: if isAuthenticated() &&
+        request.resource.data.actorUid == request.auth.uid &&
+        request.resource.data.recipientUid != request.auth.uid;
+
+      // Only the recipient may update notification status (e.g. mark as read)
+      allow update: if isAuthenticated() &&
+        resource.data.recipientUid == request.auth.uid &&
+        request.resource.data.recipientUid == resource.data.recipientUid &&
+        request.resource.data.actorUid == resource.data.actorUid;
+
+      // Only the recipient may delete their notification
+      allow delete: if isAuthenticated() && resource.data.recipientUid == request.auth.uid;
+    }
+
+    // ----------------------------------------------------
+    // DEFAULT DENY FOR ALL OTHER PATHS
+    // ----------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

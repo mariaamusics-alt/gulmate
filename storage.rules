@@ -1,0 +1,114 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // Helper functions for security validation
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isValidImage() {
+      return request.resource != null &&
+        request.resource.size <= 10 * 1024 * 1024 &&
+        request.resource.contentType.matches('image/(jpeg|jpg|png|webp)');
+    }
+
+    // -----------------------------------------------------------------
+    // PUBLIC PROFILE PHOTOS
+    // Path: users/{userId}/photos/public/{fileName}
+    // Discovery catalog: Authenticated users can read candidate photos.
+    // Only the profile owner can upload, replace, or delete.
+    // -----------------------------------------------------------------
+    match /users/{userId}/photos/public/{fileName} {
+      // Authenticated Bandhan users browsing matrimonial profiles may view public photos
+      allow read: if isAuthenticated();
+
+      // Only the authenticated profile owner may upload or update photos
+      allow create, update: if isOwner(userId) && isValidImage();
+
+      // Only the profile owner may delete their own photos
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/photos/{fileName} {
+      allow read: if isAuthenticated();
+      allow create, update: if isOwner(userId) && isValidImage();
+      allow delete: if isOwner(userId);
+    }
+
+    // -----------------------------------------------------------------
+    // PRIVATE PHOTOS
+    // Path: users/{userId}/photos/private/{fileName}
+    // Restrictive owner-only access. Never exposed to arbitrary users.
+    // -----------------------------------------------------------------
+    match /users/{userId}/photos/private/{fileName} {
+      // Strictly restricted to the owner only
+      allow read: if isOwner(userId);
+
+      // Only the owner can upload with valid image constraints
+      allow create, update: if isOwner(userId) && isValidImage();
+
+      // Only the owner can delete
+      allow delete: if isOwner(userId);
+    }
+
+    // -----------------------------------------------------------------
+    // VERIFICATION MEDIA (Selfie / ID)
+    // Path: users/{userId}/verification/{fileName}
+    // Highly restricted: Owner upload/read only. Zero public visibility.
+    // -----------------------------------------------------------------
+    match /users/{userId}/verification/{fileName} {
+      // Owner can view their own verification selfie
+      allow read: if isOwner(userId);
+
+      // Owner can upload verification selfie
+      allow create, update: if isOwner(userId) && isValidImage();
+
+      // Owner can delete
+      allow delete: if isOwner(userId);
+    }
+
+    // -----------------------------------------------------------------
+    // PROFILE PICTURES & VERIFICATION SELFIE
+    // Path: profile_pictures/{userId}/{fileName}
+    // -----------------------------------------------------------------
+    match /profile_pictures/{userId}/{fileName} {
+      allow read: if isAuthenticated();
+      allow create, update: if isOwner(userId) && isValidImage();
+      allow delete: if isOwner(userId);
+    }
+
+    // -----------------------------------------------------------------
+    // VOICE NOTES (Audio Messaging)
+    // Path: users/{userId}/voice_notes/{conversationId}/{fileName}
+    // Path: voice_notes/{conversationId}/{fileName}
+    // Authenticated participants can read and upload audio voice notes
+    // -----------------------------------------------------------------
+    match /users/{userId}/voice_notes/{conversationId}/{fileName} {
+      allow read: if isAuthenticated();
+      allow create, update: if isOwner(userId) &&
+        request.resource != null &&
+        request.resource.size <= 25 * 1024 * 1024;
+      allow delete: if isOwner(userId);
+    }
+
+    match /voice_notes/{conversationId}/{fileName} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated() &&
+        request.resource != null &&
+        request.resource.size <= 25 * 1024 * 1024;
+      allow delete: if isAuthenticated();
+    }
+
+    // -----------------------------------------------------------------
+    // DEFAULT DENY FOR ALL OTHER PATHS
+    // -----------------------------------------------------------------
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
